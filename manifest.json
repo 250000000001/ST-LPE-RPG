@@ -1,0 +1,11 @@
+{
+    "display_name": "ST-LPE-RPG",
+    "loading_order": 96,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "local",
+    "version": "0.2.0",
+    "auto_update": false
+}

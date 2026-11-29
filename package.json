@@ -1,0 +1,13 @@
+{
+    "name": "st-lpe-rpg",
+    "version": "0.2.0",
+    "private": true,
+    "type": "module",
+    "description": "Standalone SillyTavern RPG sub-extension for ST-LPE: progression, attributes/resources, structured inventory, conditions, conditional rules, and compact inspection UI.",
+    "scripts": {
+        "test": "node --test test/*.test.mjs"
+    },
+    "engines": {
+        "node": ">=20"
+    }
+}

@@ -1,0 +1,8 @@
+﻿node_modules/
+_tmp/
+.env
+.env.*
+files.txt
+grep_results.txt
+search_results_all.txt
+test/.chrome-*
