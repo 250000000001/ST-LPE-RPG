@@ -23,13 +23,28 @@ import {
     makeId,
     normalizeMods,
 } from './items.js';
+import { createLegacyAliasMap } from './localization.js';
 import { normalizeProgression, STAGES } from './progression.js';
 
 export const CONDITION_KINDS = Object.freeze(['buff', 'debuff', 'status', 'flag']);
 export const DURATION_UNITS = Object.freeze(['turns', 'rounds', 'permanent']);
+export const CONDITION_KIND_LABELS = Object.freeze({ buff: 'Buff', debuff: 'Debuff', status: 'Status', flag: 'Flag' });
+export const DURATION_UNIT_LABELS = Object.freeze({ turns: 'turns', rounds: 'rounds', permanent: 'permanent' });
 export const RULE_OPS = Object.freeze([
     '==', '!=', '>', '>=', '<', '<=',
     'has', 'not-has', 'in', 'contains', 'exists', 'not-exists',
+]);
+
+const CONDITION_KIND_ALIASES = createLegacyAliasMap([
+    ['\u589e\u76ca', 'buff'],
+    ['\u51cf\u76ca', 'debuff'],
+    ['\u72b6\u6001', 'status'],
+    ['\u6807\u8bb0', 'flag'],
+]);
+const DURATION_UNIT_ALIASES = createLegacyAliasMap([
+    ['\u56de\u5408', 'turns'],
+    ['\u8f6e', 'rounds'],
+    ['\u6c38\u4e45', 'permanent'],
 ]);
 
 const STAGE_ORDER = new Map(STAGES.map((s) => [s.id, s.order]));
@@ -63,18 +78,27 @@ function uniqueStrings(list) {
     return [...new Set(list.map((v) => toText(v)).filter(Boolean))];
 }
 
+function normalizeConditionKind(raw) {
+    if (typeof raw !== 'string') return undefined;
+    const key = raw.trim().toLowerCase();
+    return CONDITION_KINDS.includes(key) ? key : CONDITION_KIND_ALIASES.get(key);
+}
+
+function normalizeDurationUnit(raw) {
+    if (typeof raw !== 'string') return undefined;
+    const key = raw.trim().toLowerCase();
+    return DURATION_UNITS.includes(key) ? key : DURATION_UNIT_ALIASES.get(key);
+}
+
 /**
  * Normalize a single condition/effect record.
  */
 export function normalizeCondition(raw = {}) {
     const source = raw && typeof raw === 'object' ? raw : {};
-    const kind = CONDITION_KINDS.includes(source.kind) ? source.kind : 'status';
+    const kind = normalizeConditionKind(source.kind) ?? 'status';
 
     const hasFinite = toFiniteOrNull(source.remaining) !== null || toFiniteOrNull(source.duration) !== null;
-    let unit;
-    if (DURATION_UNITS.includes(source.unit)) unit = source.unit;
-    else if (source.unit === 'permanent') unit = 'permanent';
-    else unit = hasFinite ? 'turns' : 'permanent';
+    const unit = normalizeDurationUnit(source.unit) ?? (hasFinite ? 'turns' : 'permanent');
 
     let remaining = null;
     let duration = null;
@@ -193,7 +217,8 @@ export function removeCondition(conditions, ref) {
 export function tickConditions(conditions, amount = 1, opts = {}) {
     const list = normalizeConditions(conditions);
     const step = Math.max(0, toInt(amount, 1));
-    const unitFilter = DURATION_UNITS.includes(opts.unit) && opts.unit !== 'permanent' ? opts.unit : null;
+    const unit = normalizeDurationUnit(opts.unit);
+    const unitFilter = unit === 'permanent' ? null : unit;
 
     const kept = [];
     const expired = [];

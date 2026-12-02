@@ -1,14 +1,24 @@
 /**
- * ST-LPE-RPG — compact inspection & mutation panel.
+ * ST-LPE-RPG — Character Sheet panel (twilight obsidian + antique gold).
  *
- * Renders progression, attributes/resources, structured inventory (items,
- * equipment, skills) and writes every change through the isolated state store.
+ * Renders progression, resources, attributes, conditions, inventory and
+ * skills, and writes every change through the isolated state store.
  * Pure DOM; no host globals, no framework.
+ *
+ * Contract: createRpgUi({ store, getLpeName, onOpenChange }) returns
+ * { mount, render, open, close, toggle, destroy, setRailAttached, isOpen }.
  */
 
 import {
+    ATTR_KEYS,
+    ATTR_LABELS,
+    ATTR_SHORT_LABELS,
     EQUIP_SLOTS,
     ITEM_KINDS,
+    KIND_LABELS,
+    RESOURCE_KEYS,
+    RESOURCE_LABELS,
+    SLOT_LABELS,
     addItem,
     computeEffectiveStats,
     equipItem,
@@ -17,6 +27,12 @@ import {
     unequipItem,
     useItem,
 } from './items.js';
+import {
+    CONDITION_KINDS,
+    CONDITION_KIND_LABELS,
+    DURATION_UNITS,
+    DURATION_UNIT_LABELS,
+} from './conditions.js';
 import {
     MAX_LEVEL,
     STAGES,
@@ -28,16 +44,31 @@ import {
     tierName,
 } from './progression.js';
 
-const ATTR_LABELS = { str: '力量', dex: '敏捷', con: '体质', int: '智力', spi: '精神' };
-const RES_LABELS = { hp: 'HP', mp: 'MP', sp: 'SP' };
-const KIND_LABELS = { item: '物品', equipment: '装备', consumable: '消耗品', skill: '技能' };
-const SLOT_LABELS = {
-    weapon: '武器', offhand: '副手', armor: '护甲', head: '头部', accessory: '饰品', trinket: '奇物',
-};
-const COND_KIND_LABELS = { buff: '增益', debuff: '减益', status: '状态', flag: '标记' };
-const COND_KIND_LIST = ['buff', 'debuff', 'status', 'flag'];
-const UNIT_LABELS = { turns: '回合', rounds: '轮', permanent: '永久' };
-const UNIT_LIST = ['turns', 'rounds', 'permanent'];
+const TABS = Object.freeze([
+    { id: 'conditions', label: 'Conditions & Buffs' },
+    { id: 'gear', label: 'Equipment & Bag' },
+    { id: 'skills', label: 'Skills' },
+]);
+
+const RES_DELTAS = Object.freeze([-5, -1, 1, 5]);
+const RESET_ARM_MS = 6000;
+
+const CREST_SVG = `
+    <svg viewBox="0 0 48 56" aria-hidden="true" focusable="false">
+        <defs>
+            <linearGradient id="lpeRpgGold" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#f6e2a8"/>
+                <stop offset="0.45" stop-color="#c9a24f"/>
+                <stop offset="1" stop-color="#7a5a22"/>
+            </linearGradient>
+        </defs>
+        <path d="M24 2 L44 9 V26 C44 40 35 49 24 54 C13 49 4 40 4 26 V9 Z"
+              fill="rgba(18,16,28,0.92)" stroke="url(#lpeRpgGold)" stroke-width="2.4"/>
+        <path d="M24 8 L38 13 V26 C38 36 32 43 24 47 C16 43 10 36 10 26 V13 Z"
+              fill="none" stroke="url(#lpeRpgGold)" stroke-width="1" opacity="0.55"/>
+        <path d="M24 15 L27.2 23 L35 24 L29 29.4 L30.8 37.5 L24 33.3 L17.2 37.5 L19 29.4 L13 24 L20.8 23 Z"
+              fill="url(#lpeRpgGold)"/>
+    </svg>`;
 
 function escapeHtml(value) {
     return String(value ?? '')
@@ -48,20 +79,47 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
-function modsSummary(record) {
-    const parts = [];
-    for (const [key, label] of Object.entries(ATTR_LABELS)) {
-        const v = record.mods?.attributes?.[key];
-        if (v) parts.push(`${label}${v > 0 ? '+' : ''}${v}`);
-    }
-    for (const [key, label] of Object.entries(RES_LABELS)) {
-        const v = record.mods?.resources?.[key];
-        if (v) parts.push(`${label}${v > 0 ? '+' : ''}${v}`);
-    }
-    return parts.join(' ');
+function signed(n) {
+    return `${n > 0 ? '+' : ''}${n}`;
 }
 
-export function createRpgUi({ store, getLpeName } = {}) {
+function pct(cur, max) {
+    if (!(max > 0)) return 0;
+    return Math.max(0, Math.min(100, Math.round((cur / max) * 100)));
+}
+
+function modPills(record) {
+    const pills = [];
+    for (const key of ATTR_KEYS) {
+        const v = record.mods?.attributes?.[key];
+        if (v) pills.push({ label: `${ATTR_SHORT_LABELS[key]} ${signed(v)}`, v });
+    }
+    for (const key of RESOURCE_KEYS) {
+        const v = record.mods?.resources?.[key];
+        if (v) pills.push({ label: `${RESOURCE_LABELS[key]} ${signed(v)}`, v });
+    }
+    if (!pills.length) return '';
+    return `<span class="lpe-rpg-mods">${pills.map((p) => `<span class="lpe-rpg-mod ${p.v > 0 ? 'lpe-rpg-mod-pos' : 'lpe-rpg-mod-neg'}">${escapeHtml(p.label)}</span>`).join('')}</span>`;
+}
+
+function modTargetOptions() {
+    return [
+        '<option value="">No modifier</option>',
+        ...ATTR_KEYS.map((k) => `<option value="attr:${k}">${ATTR_SHORT_LABELS[k]} · ${ATTR_LABELS[k]}</option>`),
+        ...RESOURCE_KEYS.map((k) => `<option value="res:${k}">${RESOURCE_LABELS[k]} max</option>`),
+    ].join('');
+}
+
+function buildMods(target, amount) {
+    const value = Math.trunc(Number(amount) || 0);
+    if (!target || !value) return undefined;
+    const [group, key] = String(target).split(':');
+    if (group === 'attr' && ATTR_KEYS.includes(key)) return { attributes: { [key]: value } };
+    if (group === 'res' && RESOURCE_KEYS.includes(key)) return { resources: { [key]: value } };
+    return undefined;
+}
+
+export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
     if (!store) throw new TypeError('createRpgUi requires a store');
 
     let fab = null;
@@ -69,6 +127,20 @@ export function createRpgUi({ store, getLpeName } = {}) {
     let body = null;
     let mounted = false;
     let open = false;
+    let railAttached = false;
+
+    // View-only state, preserved across re-renders.
+    let activeTab = 'conditions';
+    let resetArmed = false;
+    let resetTimer = null;
+    const drawers = { condition: false, item: false };
+    let drafts = {};
+
+    function setRailAttached(attached) {
+        railAttached = Boolean(attached);
+        if (fab) fab.hidden = railAttached;
+        panel?.classList.toggle('lpe-rpg-panel-docked', railAttached);
+    }
 
     function mount() {
         if (mounted || typeof document === 'undefined') return;
@@ -77,21 +149,22 @@ export function createRpgUi({ store, getLpeName } = {}) {
         fab = document.createElement('button');
         fab.type = 'button';
         fab.className = 'lpe-rpg-fab';
-        fab.title = 'LPE RPG';
-        fab.textContent = 'RPG';
+        fab.hidden = railAttached;
+        fab.title = 'RPG Character Sheet';
+        fab.setAttribute('aria-label', 'Open RPG Character Sheet');
+        fab.innerHTML = `<span class="lpe-rpg-fab-crest">${CREST_SVG}</span><span>RPG</span>`;
         fab.addEventListener('click', () => toggle());
 
         panel = document.createElement('section');
         panel.className = 'lpe-rpg-panel';
-        panel.setAttribute('aria-label', 'LPE RPG');
+        panel.classList.toggle('lpe-rpg-panel-docked', railAttached);
+        panel.setAttribute('aria-label', 'RPG Character Sheet');
+        panel.setAttribute('role', 'dialog');
         panel.hidden = true;
         panel.innerHTML = `
             <header class="lpe-rpg-head">
-                <span class="lpe-rpg-title">LPE RPG <small class="lpe-rpg-sub"></small></span>
-                <span class="lpe-rpg-head-actions">
-                    <button type="button" class="lpe-rpg-btn lpe-rpg-btn-ghost" data-action="reset" title="Reset RPG state for this chat">Reset</button>
-                    <button type="button" class="lpe-rpg-btn lpe-rpg-btn-ghost" data-action="close" title="Close">×</button>
-                </span>
+                <span class="lpe-rpg-title">Character Sheet <small class="lpe-rpg-sub"></small></span>
+                <button type="button" class="lpe-rpg-btn lpe-rpg-btn-icon" data-action="close" title="Close" aria-label="Close">×</button>
             </header>
             <div class="lpe-rpg-body" data-role="body"></div>
         `;
@@ -99,6 +172,7 @@ export function createRpgUi({ store, getLpeName } = {}) {
 
         panel.addEventListener('click', onClick);
         panel.addEventListener('change', onChange);
+        panel.addEventListener('keydown', onKeydown);
 
         document.body.appendChild(fab);
         document.body.appendChild(panel);
@@ -107,16 +181,21 @@ export function createRpgUi({ store, getLpeName } = {}) {
     function openPanel() {
         mount();
         if (!panel) return;
+        const changed = !open;
         open = true;
         panel.hidden = false;
         fab?.classList.add('lpe-rpg-fab-hidden');
         render();
+        if (changed) onOpenChange?.(true);
     }
 
     function close() {
+        if (!open) return;
         open = false;
+        disarmReset();
         if (panel) panel.hidden = true;
         fab?.classList.remove('lpe-rpg-fab-hidden');
+        onOpenChange?.(false);
     }
 
     function toggle() {
@@ -125,232 +204,451 @@ export function createRpgUi({ store, getLpeName } = {}) {
     }
 
     function destroy() {
+        close();
+        disarmReset();
         mounted = false;
-        open = false;
         fab?.remove();
         panel?.remove();
         fab = null;
         panel = null;
         body = null;
+        drafts = {};
     }
 
-    function progressionHtml(state) {
+    function armReset() {
+        resetArmed = true;
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+            resetTimer = null;
+            if (!resetArmed) return;
+            resetArmed = false;
+            if (open) render();
+        }, RESET_ARM_MS);
+    }
+
+    function disarmReset() {
+        resetArmed = false;
+        clearTimeout(resetTimer);
+        resetTimer = null;
+    }
+
+    function characterName() {
+        try {
+            const name = typeof getLpeName === 'function' ? String(getLpeName() || '').trim() : '';
+            return name || 'Adventurer';
+        } catch {
+            return 'Adventurer';
+        }
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Draft preservation: typed-but-unsubmitted form values survive renders */
+    /* ---------------------------------------------------------------- */
+
+    function captureDrafts() {
+        if (!body) return;
+        for (const el of body.querySelectorAll('[data-role]')) {
+            const role = el.dataset.role;
+            if (!/^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) continue;
+            drafts[role] = el.type === 'checkbox' ? el.checked : el.value;
+        }
+    }
+
+    function restoreDrafts() {
+        if (!body) return;
+        for (const [role, value] of Object.entries(drafts)) {
+            const el = body.querySelector(`[data-role="${role}"]`);
+            if (!el || el.disabled) continue;
+            if (el.type === 'checkbox') el.checked = Boolean(value);
+            else el.value = value;
+        }
+    }
+
+    function clearDrafts(prefix) {
+        for (const key of Object.keys(drafts)) {
+            if (key.startsWith(prefix)) delete drafts[key];
+        }
+        if (!body) return;
+        for (const el of body.querySelectorAll('[data-role]')) {
+            if (!el.dataset.role?.startsWith(prefix)) continue;
+            if (el.type === 'checkbox') el.checked = false;
+            else if (el.type === 'number') el.value = el.defaultValue || '';
+            else if (el.tagName === 'SELECT') el.selectedIndex = 0;
+            else el.value = '';
+        }
+    }
+
+    function draftValue(role) {
+        return panel?.querySelector(`[data-role="${role}"]`)?.value;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Banner                                                            */
+    /* ---------------------------------------------------------------- */
+
+    function bannerHtml(state) {
         const p = state.progression;
         const maxed = p.level >= MAX_LEVEL;
+        const xpPct = maxed ? 100 : pct(p.xp, p.xpToNext);
         const stageOptions = STAGES.map((s) => {
             const disabled = s.minLevel > p.level && s.id !== p.stage;
-            return `<option value="${s.id}" ${s.id === p.stage ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${escapeHtml(s.name)} (Lv${s.minLevel}+)</option>`;
+            return `<option value="${s.id}" ${s.id === p.stage ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${escapeHtml(s.name)} (Lv ${s.minLevel}+)</option>`;
         }).join('');
 
+        const resetControls = resetArmed
+            ? `<span class="lpe-rpg-reset-confirm" role="group" aria-label="Confirm reset">
+                    <button type="button" class="lpe-rpg-btn lpe-rpg-pill-btn lpe-rpg-btn-danger" data-action="reset-confirm" title="Wipe RPG state for this chat">Confirm Reset</button>
+                    <button type="button" class="lpe-rpg-btn lpe-rpg-pill-btn lpe-rpg-btn-ghost" data-action="reset-cancel">Cancel</button>
+               </span>`
+            : '<button type="button" class="lpe-rpg-btn lpe-rpg-pill-btn lpe-rpg-btn-ghost" data-action="reset" title="Reset RPG state for this chat">Reset</button>';
+
         return `
-            <div class="lpe-rpg-card">
-                <div class="lpe-rpg-card-title">Progression</div>
-                <div class="lpe-rpg-row">
-                    <label>Level
-                        <input type="number" class="lpe-rpg-input" data-field="level" min="1" max="${MAX_LEVEL}" value="${p.level}">
-                    </label>
-                    <span class="lpe-rpg-pill">Tier ${p.tier} · ${escapeHtml(tierName(p.level))}</span>
-                    <span class="lpe-rpg-pill">Stage · ${escapeHtml(stageName(p.stage))}</span>
+            <div class="lpe-rpg-banner">
+                <div class="lpe-rpg-banner-top">
+                    <span class="lpe-rpg-crest">${CREST_SVG}</span>
+                    <div class="lpe-rpg-identity">
+                        <div class="lpe-rpg-name" title="${escapeHtml(characterName())}">${escapeHtml(characterName())}</div>
+                        <div class="lpe-rpg-identity-row">
+                            <label class="lpe-rpg-level" title="Level (1-${MAX_LEVEL})">
+                                <span class="lpe-rpg-level-tag">LV</span>
+                                <input type="number" class="lpe-rpg-input lpe-rpg-level-input" data-field="level" min="1" max="${MAX_LEVEL}" value="${p.level}" aria-label="Level">
+                            </label>
+                            <span class="lpe-rpg-tier lpe-rpg-tier-${p.tier}">Tier ${p.tier} · ${escapeHtml(tierName(p.level))}</span>
+                        </div>
+                    </div>
+                    <div class="lpe-rpg-banner-actions">${resetControls}</div>
                 </div>
-                <div class="lpe-rpg-row">
-                    <span class="lpe-rpg-muted">XP ${p.xp} / ${maxed ? 'MAX' : p.xpToNext}</span>
-                    <label class="lpe-rpg-inline">Add XP
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-sm" data-role="xp-input" min="0" step="1" value="0" ${maxed ? 'disabled' : ''}>
+                <div class="lpe-rpg-banner-row">
+                    <label class="lpe-rpg-stage" title="Ascension Stage">
+                        <span class="lpe-rpg-micro">Ascension</span>
+                        <select class="lpe-rpg-input lpe-rpg-stage-select" data-field="stage" aria-label="Ascension Stage">${stageOptions}</select>
                     </label>
-                    <button type="button" class="lpe-rpg-btn" data-action="add-xp" ${maxed ? 'disabled' : ''}>Grant</button>
+                    ${p.statPoints > 0
+                        ? `<span class="lpe-rpg-points" title="Unspent stat points">Stat Points <b class="lpe-rpg-num">${p.statPoints}</b></span>`
+                        : ''}
                 </div>
-                <div class="lpe-rpg-row">
-                    <span class="lpe-rpg-pill">Stat Points · ${p.statPoints}</span>
-                    <label class="lpe-rpg-inline">Allocate
-                        <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="alloc-attr">
-                            ${Object.entries(ATTR_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}
-                        </select>
-                    </label>
-                    <button type="button" class="lpe-rpg-btn" data-action="alloc" ${p.statPoints < 1 ? 'disabled' : ''}>+1</button>
-                </div>
-                <div class="lpe-rpg-row">
-                    <label class="lpe-rpg-inline">Stage
-                        <select class="lpe-rpg-input" data-field="stage">${stageOptions}</select>
-                    </label>
+                <div class="lpe-rpg-xp">
+                    <div class="lpe-rpg-xp-head">
+                        <span class="lpe-rpg-micro">Experience</span>
+                        <span class="lpe-rpg-num lpe-rpg-xp-val">${maxed ? 'MAX' : `${p.xp} / ${p.xpToNext}`} <span class="lpe-rpg-xp-pct">${xpPct}%</span></span>
+                    </div>
+                    <div class="lpe-rpg-xp-row">
+                        <div class="lpe-rpg-bar lpe-rpg-bar-xp ${maxed ? 'lpe-rpg-bar-max' : ''}" role="progressbar" aria-label="Experience" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${xpPct}">
+                            <span class="lpe-rpg-bar-fill" style="width:${xpPct}%"></span>
+                        </div>
+                        <span class="lpe-rpg-xp-grant">
+                            <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="xp-input" min="0" step="1" value="10" aria-label="XP amount" ${maxed ? 'disabled' : ''}>
+                            <button type="button" class="lpe-rpg-btn lpe-rpg-btn-gold" data-action="add-xp" title="Grant XP" ${maxed ? 'disabled' : ''}>+XP</button>
+                        </span>
+                    </div>
                 </div>
             </div>
         `;
     }
 
+    /* ---------------------------------------------------------------- */
+    /* Resources                                                         */
+    /* ---------------------------------------------------------------- */
+
+    function resourcesHtml(state, effective) {
+        const rows = RESOURCE_KEYS.map((key) => {
+            const base = state.resources[key] || { cur: 0, max: 1 };
+            const eff = effective.resources[key] || base;
+            const fill = pct(eff.cur, eff.max);
+            const low = fill <= 25 ? 'lpe-rpg-gauge-low' : '';
+            const buttons = RES_DELTAS.map((d) => `
+                <button type="button" class="lpe-rpg-btn lpe-rpg-btn-xs ${d < 0 ? 'lpe-rpg-btn-minus' : 'lpe-rpg-btn-plus'}"
+                        data-action="res-delta" data-key="${key}" data-delta="${d}" aria-label="${RESOURCE_LABELS[key]} ${signed(d)}">${signed(d)}</button>`).join('');
+            return `
+                <div class="lpe-rpg-gauge lpe-rpg-gauge-${key} ${low}">
+                    <div class="lpe-rpg-gauge-head">
+                        <span class="lpe-rpg-gauge-label">${RESOURCE_LABELS[key]}</span>
+                        <span class="lpe-rpg-num lpe-rpg-gauge-val">${eff.cur} <span class="lpe-rpg-faint">/</span> ${eff.max}</span>
+                    </div>
+                    <div class="lpe-rpg-bar" role="progressbar" aria-label="${RESOURCE_LABELS[key]}" aria-valuemin="0" aria-valuemax="${eff.max}" aria-valuenow="${eff.cur}">
+                        <span class="lpe-rpg-bar-fill" style="width:${fill}%"></span>
+                    </div>
+                    <div class="lpe-rpg-gauge-ctrl">
+                        <span class="lpe-rpg-gauge-btns">${buttons}</span>
+                        <span class="lpe-rpg-gauge-base" title="Base current / maximum">
+                            <span class="lpe-rpg-micro">Base</span>
+                            <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-field="res-cur" data-key="${key}" min="0" value="${base.cur}" aria-label="${RESOURCE_LABELS[key]} base current">
+                            <span class="lpe-rpg-faint">/</span>
+                            <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-field="res-max" data-key="${key}" min="1" value="${base.max}" aria-label="${RESOURCE_LABELS[key]} base maximum">
+                        </span>
+                    </div>
+                </div>`;
+        }).join('');
+        return `<section class="lpe-rpg-section lpe-rpg-gauges" aria-label="Resources">${rows}</section>`;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Attributes                                                        */
+    /* ---------------------------------------------------------------- */
+
     function attributesHtml(state, effective) {
-        const rows = Object.entries(ATTR_LABELS).map(([key, label]) => {
+        const points = state.progression.statPoints;
+        const tiles = ATTR_KEYS.map((key) => {
             const base = state.attributes[key] ?? 0;
             const total = effective.attributes[key] ?? base;
             const delta = total - base;
             return `
-                <tr>
-                    <th>${label}</th>
-                    <td><input type="number" class="lpe-rpg-input lpe-rpg-input-sm" data-field="attr" data-key="${key}" min="0" value="${base}"></td>
-                    <td class="lpe-rpg-num">${total}${delta ? ` <span class="lpe-rpg-delta">(${delta > 0 ? '+' : ''}${delta})</span>` : ''}</td>
-                </tr>`;
-        }).join('');
-
-        const resRows = Object.entries(RES_LABELS).map(([key, label]) => {
-            const base = state.resources[key] || { cur: 0, max: 1 };
-            const eff = effective.resources[key] || base;
-            return `
-                <tr>
-                    <th>${label}</th>
-                    <td>
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-field="res-cur" data-key="${key}" min="0" value="${base.cur}">
-                        <span class="lpe-rpg-muted">/</span>
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-field="res-max" data-key="${key}" min="1" value="${base.max}">
-                    </td>
-                    <td class="lpe-rpg-num">${eff.cur} / ${eff.max}</td>
-                </tr>`;
-        }).join('');
-
-        return `
-            <div class="lpe-rpg-card">
-                <div class="lpe-rpg-card-title">Attributes &amp; Resources</div>
-                <table class="lpe-rpg-table">
-                    <thead><tr><th></th><th>Base</th><th>Effective</th></tr></thead>
-                    <tbody>${rows}${resRows}</tbody>
-                </table>
-            </div>
-        `;
-    }
-
-    function recordRow(record) {
-        const meta = [];
-        if (record.kind === 'equipment') meta.push(`slot:${escapeHtml(SLOT_LABELS[record.slot] || record.slot || '—')}`);
-        if (record.qty > 1) meta.push(`×${record.qty}`);
-        if (record.maxDurability !== null) meta.push(`dur ${record.durability}/${record.maxDurability}`);
-        if (record.maxCharges !== null) meta.push(`chg ${record.charges}/${record.maxCharges}`);
-        const mods = modsSummary(record);
-        if (mods) meta.push(mods);
-
-        const actions = [];
-        if (record.kind === 'equipment') {
-            actions.push(record.equipped
-                ? `<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="unequip" data-id="${escapeHtml(record.id)}">Unequip</button>`
-                : `<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="equip" data-id="${escapeHtml(record.id)}">Equip</button>`);
-        }
-        if (record.kind !== 'skill' && record.kind !== 'equipment') {
-            actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="use" data-id="${escapeHtml(record.id)}">Use</button>`);
-        }
-        if (record.kind === 'equipment' && (record.maxCharges !== null || record.maxDurability !== null)) {
-            actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="use" data-id="${escapeHtml(record.id)}">Use</button>`);
-        }
-        if (record.kind !== 'skill' && record.qty > 1) {
-            actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="split" data-id="${escapeHtml(record.id)}">Split</button>`);
-        }
-        actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm lpe-rpg-btn-danger" data-action="drop" data-id="${escapeHtml(record.id)}">Drop</button>`);
-
-        return `
-            <li class="lpe-rpg-item ${record.equipped ? 'lpe-rpg-item-equipped' : ''}" data-kind="${record.kind}">
-                <div class="lpe-rpg-item-main">
-                    <span class="lpe-rpg-item-name">${escapeHtml(record.name)}</span>
-                    <span class="lpe-rpg-badge">${escapeHtml(KIND_LABELS[record.kind] || record.kind)}</span>
-                    <span class="lpe-rpg-muted">${escapeHtml(meta.join(' · '))}</span>
-                    ${record.description ? `<div class="lpe-rpg-desc">${escapeHtml(record.description)}</div>` : ''}
-                </div>
-                <div class="lpe-rpg-item-actions">${actions.join('')}</div>
-            </li>`;
-    }
-
-    function inventoryHtml(state) {
-        const inventory = state.inventory || [];
-        const equipment = inventory.filter((r) => r.kind === 'equipment');
-        const skills = inventory.filter((r) => r.kind === 'skill');
-        const others = inventory.filter((r) => r.kind !== 'equipment' && r.kind !== 'skill');
-
-        const section = (title, records) => `
-            <div class="lpe-rpg-subtitle">${title} <span class="lpe-rpg-muted">(${records.length})</span></div>
-            ${records.length
-                ? `<ul class="lpe-rpg-list">${records.map(recordRow).join('')}</ul>`
-                : '<div class="lpe-rpg-empty">None</div>'}
-        `;
-
-        return `
-            <div class="lpe-rpg-card">
-                <div class="lpe-rpg-card-title">Inventory</div>
-                ${section('Equipment', equipment)}
-                ${section('Items', others)}
-                ${section('Skills', skills)}
-                <form class="lpe-rpg-add" data-role="add-form" onsubmit="return false;">
-                    <div class="lpe-rpg-row">
-                        <input type="text" class="lpe-rpg-input" data-role="add-name" placeholder="Name" maxlength="80">
-                        <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="add-kind">
-                            ${ITEM_KINDS.map((k) => `<option value="${k}">${KIND_LABELS[k]}</option>`).join('')}
-                        </select>
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="add-qty" min="1" value="1" title="Quantity">
-                        <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="add-slot" title="Slot (equipment)">
-                            ${EQUIP_SLOTS.map((s) => `<option value="${s}">${SLOT_LABELS[s] || s}</option>`).join('')}
-                        </select>
-                        <button type="button" class="lpe-rpg-btn" data-action="add-item">Add</button>
+                <div class="lpe-rpg-attr lpe-rpg-attr-${key}">
+                    <div class="lpe-rpg-attr-head">
+                        <span class="lpe-rpg-attr-short">${ATTR_SHORT_LABELS[key]}</span>
+                        <span class="lpe-rpg-attr-name">${ATTR_LABELS[key]}</span>
                     </div>
-                    <input type="text" class="lpe-rpg-input lpe-rpg-add-desc" data-role="add-desc" placeholder="Description (optional)" maxlength="160">
-                </form>
-            </div>
-        `;
+                    <div class="lpe-rpg-attr-body">
+                        <span class="lpe-rpg-attr-eff lpe-rpg-num" title="Effective">${total}</span>
+                        ${delta ? `<span class="lpe-rpg-delta ${delta > 0 ? 'lpe-rpg-delta-pos' : 'lpe-rpg-delta-neg'}">${signed(delta)}</span>` : ''}
+                        <span class="lpe-rpg-attr-side">
+                            <label class="lpe-rpg-attr-base"><span class="lpe-rpg-micro">Base</span>
+                                <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-field="attr" data-key="${key}" min="0" value="${base}" aria-label="${ATTR_LABELS[key]} base">
+                            </label>
+                            ${points > 0 ? `<button type="button" class="lpe-rpg-btn lpe-rpg-btn-alloc" data-action="alloc-key" data-key="${key}" title="Spend 1 stat point on ${ATTR_LABELS[key]}" aria-label="Allocate 1 point to ${ATTR_LABELS[key]}">+1</button>` : ''}
+                        </span>
+                    </div>
+                </div>`;
+        }).join('');
+        return `
+            <section class="lpe-rpg-section" aria-label="Attributes">
+                <div class="lpe-rpg-section-title">
+                    <span>Attributes</span>
+                    ${points > 0 ? `<span class="lpe-rpg-points lpe-rpg-points-sm">${points} to spend</span>` : ''}
+                </div>
+                <div class="lpe-rpg-attrs">${tiles}</div>
+            </section>`;
     }
 
-    function conditionRow(record) {
-        const meta = [];
-        meta.push(record.unit === 'permanent' ? 'permanent' : `${record.remaining}/${record.duration} ${UNIT_LABELS[record.unit] || record.unit}`);
-        if (record.stackable || record.stacks > 1) meta.push(`stacks ${record.stacks}`);
-        if (record.tags?.length) meta.push(record.tags.join(','));
-        const mods = modsSummary(record);
-        if (mods) meta.push(mods);
+    /* ---------------------------------------------------------------- */
+    /* Conditions tab                                                    */
+    /* ---------------------------------------------------------------- */
+
+    function conditionCard(record) {
+        const unitLabel = DURATION_UNIT_LABELS[record.unit] || record.unit;
+        const permanent = record.unit === 'permanent' || record.remaining === null;
+        const durPct = permanent ? 100 : pct(record.remaining, record.duration || record.remaining || 1);
+        const chips = [];
+        chips.push(permanent
+            ? `<span class="lpe-rpg-chip">${escapeHtml(unitLabel)}</span>`
+            : `<span class="lpe-rpg-chip lpe-rpg-num">${record.remaining}/${record.duration ?? record.remaining} ${escapeHtml(unitLabel)}</span>`);
+        if (record.stackable || record.stacks > 1) chips.push(`<span class="lpe-rpg-chip lpe-rpg-num">×${record.stacks} stacks</span>`);
+        for (const tag of record.tags || []) chips.push(`<span class="lpe-rpg-chip lpe-rpg-chip-tag">${escapeHtml(tag)}</span>`);
 
         return `
-            <li class="lpe-rpg-item lpe-rpg-condition lpe-rpg-condition-${record.kind}">
-                <div class="lpe-rpg-item-main">
-                    <span class="lpe-rpg-item-name">${escapeHtml(record.name)}</span>
-                    <span class="lpe-rpg-badge lpe-rpg-badge-${record.kind}">${escapeHtml(COND_KIND_LABELS[record.kind] || record.kind)}</span>
-                    <span class="lpe-rpg-muted">${escapeHtml(meta.join(' · '))}</span>
+            <li class="lpe-rpg-card lpe-rpg-condition lpe-rpg-condition-${escapeHtml(record.kind)}">
+                <div class="lpe-rpg-card-main">
+                    <div class="lpe-rpg-card-line">
+                        <span class="lpe-rpg-badge lpe-rpg-badge-${escapeHtml(record.kind)}">${escapeHtml(CONDITION_KIND_LABELS[record.kind] || record.kind)}</span>
+                        <span class="lpe-rpg-card-name">${escapeHtml(record.name)}</span>
+                    </div>
+                    <div class="lpe-rpg-card-line">${chips.join('')}${modPills(record)}</div>
                     ${record.description ? `<div class="lpe-rpg-desc">${escapeHtml(record.description)}</div>` : ''}
+                    <div class="lpe-rpg-dur" aria-hidden="true"><span style="width:${durPct}%"></span></div>
                 </div>
-                <div class="lpe-rpg-item-actions">
+                <div class="lpe-rpg-card-actions">
                     <button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm lpe-rpg-btn-danger" data-action="remove-condition" data-id="${escapeHtml(record.id)}">Remove</button>
                 </div>
             </li>`;
     }
 
-    function conditionsHtml(state) {
+    function conditionsTab(state) {
         const conditions = state.conditions || [];
         return `
-            <div class="lpe-rpg-card">
-                <div class="lpe-rpg-card-title">Conditions <span class="lpe-rpg-muted">(${conditions.length})</span></div>
-                ${conditions.length
-                    ? `<ul class="lpe-rpg-list">${conditions.map(conditionRow).join('')}</ul>`
-                    : '<div class="lpe-rpg-empty">No active conditions</div>'}
-                <div class="lpe-rpg-row lpe-rpg-tick-row">
-                    <label class="lpe-rpg-inline">Tick
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="tick-amount" min="1" step="1" value="1">
-                    </label>
-                    <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="tick-unit">
-                        <option value="all">all</option>
-                        <option value="turns">${UNIT_LABELS.turns}</option>
-                        <option value="rounds">${UNIT_LABELS.rounds}</option>
-                    </select>
-                    <button type="button" class="lpe-rpg-btn" data-action="tick-conditions">Advance</button>
-                    <button type="button" class="lpe-rpg-btn lpe-rpg-btn-danger" data-action="clear-conditions">Clear</button>
-                </div>
-                <form class="lpe-rpg-add" data-role="add-condition-form" onsubmit="return false;">
-                    <div class="lpe-rpg-row">
-                        <input type="text" class="lpe-rpg-input" data-role="cond-name" placeholder="Condition name" maxlength="80">
-                        <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="cond-kind">
-                            ${COND_KIND_LIST.map((k) => `<option value="${k}">${COND_KIND_LABELS[k]}</option>`).join('')}
-                        </select>
-                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="cond-remaining" min="1" step="1" value="3" title="Duration">
-                        <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="cond-unit">
-                            ${UNIT_LIST.map((u) => `<option value="${u}">${UNIT_LABELS[u]}</option>`).join('')}
-                        </select>
-                        <label class="lpe-rpg-inline lpe-rpg-check"><input type="checkbox" data-role="cond-stackable"> Stack</label>
-                        <button type="button" class="lpe-rpg-btn" data-action="add-condition">Add</button>
-                    </div>
-                    <input type="text" class="lpe-rpg-input lpe-rpg-add-desc" data-role="cond-desc" placeholder="Description (optional)" maxlength="160">
-                </form>
+            <div class="lpe-rpg-toolbar">
+                <span class="lpe-rpg-micro">Advance</span>
+                <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="tick-amount" min="1" step="1" value="1" aria-label="Advance amount">
+                <select class="lpe-rpg-input lpe-rpg-input-sm" data-role="tick-unit" aria-label="Advance unit">
+                    <option value="all">all</option>
+                    <option value="turns">${DURATION_UNIT_LABELS.turns}</option>
+                    <option value="rounds">${DURATION_UNIT_LABELS.rounds}</option>
+                </select>
+                <button type="button" class="lpe-rpg-btn lpe-rpg-btn-gold" data-action="tick-conditions">Advance</button>
+                <span class="lpe-rpg-spacer"></span>
+                <button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm lpe-rpg-btn-danger" data-action="clear-conditions" ${conditions.length ? '' : 'disabled'}>Clear</button>
             </div>
+            ${conditions.length
+                ? `<ul class="lpe-rpg-list">${conditions.map(conditionCard).join('')}</ul>`
+                : '<div class="lpe-rpg-empty">No active conditions</div>'}
+            ${drawerHtml('condition', '+ Add Condition', `
+                <div class="lpe-rpg-form-grid">
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="cond-name" placeholder="Condition name" maxlength="80" aria-label="Condition name">
+                    <select class="lpe-rpg-input" data-role="cond-kind" aria-label="Kind">
+                        ${CONDITION_KINDS.map((k) => `<option value="${k}">${CONDITION_KIND_LABELS[k]}</option>`).join('')}
+                    </select>
+                    <span class="lpe-rpg-inline">
+                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="cond-remaining" min="1" step="1" value="3" title="Duration" aria-label="Duration">
+                        <select class="lpe-rpg-input" data-role="cond-unit" aria-label="Duration unit">
+                            ${DURATION_UNITS.map((u) => `<option value="${u}">${DURATION_UNIT_LABELS[u]}</option>`).join('')}
+                        </select>
+                    </span>
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="cond-desc" placeholder="Description (optional)" maxlength="160" aria-label="Description">
+                    <div class="lpe-rpg-form-actions lpe-rpg-span-2">
+                        <label class="lpe-rpg-check"><input type="checkbox" data-role="cond-stackable"> Stackable</label>
+                        <button type="button" class="lpe-rpg-btn lpe-rpg-btn-gold" data-action="add-condition">Add Condition</button>
+                    </div>
+                </div>`)}
         `;
     }
+
+    /* ---------------------------------------------------------------- */
+    /* Equipment & bag tab                                               */
+    /* ---------------------------------------------------------------- */
+
+    function recordCard(record) {
+        const chips = [];
+        if (record.kind === 'equipment') chips.push(`<span class="lpe-rpg-chip">${escapeHtml(SLOT_LABELS[record.slot] || record.slot || '-')}</span>`);
+        if (record.qty > 1) chips.push(`<span class="lpe-rpg-chip lpe-rpg-num">×${record.qty}</span>`);
+        if (record.maxDurability !== null) chips.push(`<span class="lpe-rpg-chip lpe-rpg-num" title="Durability">Dur ${record.durability}/${record.maxDurability}</span>`);
+        if (record.maxCharges !== null) chips.push(`<span class="lpe-rpg-chip lpe-rpg-num" title="Charges">Chg ${record.charges}/${record.maxCharges}</span>`);
+        const id = escapeHtml(record.id);
+
+        const actions = [];
+        if (record.kind === 'equipment') {
+            actions.push(record.equipped
+                ? `<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="unequip" data-id="${id}">Unequip</button>`
+                : `<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm lpe-rpg-btn-gold" data-action="equip" data-id="${id}">Equip</button>`);
+        }
+        if ((record.kind !== 'skill' && record.kind !== 'equipment')
+            || (record.kind === 'equipment' && (record.maxCharges !== null || record.maxDurability !== null))) {
+            actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="use" data-id="${id}">Use</button>`);
+        }
+        if (record.kind !== 'skill' && record.qty > 1) {
+            actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm" data-action="split" data-id="${id}">Split</button>`);
+        }
+        actions.push(`<button type="button" class="lpe-rpg-btn lpe-rpg-btn-sm lpe-rpg-btn-danger" data-action="drop" data-id="${id}">${record.kind === 'skill' ? 'Forget' : 'Drop'}</button>`);
+
+        return `
+            <li class="lpe-rpg-card lpe-rpg-record ${record.equipped ? 'lpe-rpg-record-equipped' : ''}" data-kind="${escapeHtml(record.kind)}">
+                <div class="lpe-rpg-card-main">
+                    <div class="lpe-rpg-card-line">
+                        <span class="lpe-rpg-badge lpe-rpg-badge-kind-${escapeHtml(record.kind)}">${escapeHtml(KIND_LABELS[record.kind] || record.kind)}</span>
+                        <span class="lpe-rpg-card-name">${escapeHtml(record.name)}</span>
+                        ${record.equipped ? '<span class="lpe-rpg-equipped-mark">Equipped</span>' : ''}
+                    </div>
+                    ${chips.length || modPills(record) ? `<div class="lpe-rpg-card-line">${chips.join('')}${modPills(record)}</div>` : ''}
+                    ${record.description ? `<div class="lpe-rpg-desc">${escapeHtml(record.description)}</div>` : ''}
+                </div>
+                <div class="lpe-rpg-card-actions">${actions.join('')}</div>
+            </li>`;
+    }
+
+    function listBlock(title, records, emptyText) {
+        return `
+            <div class="lpe-rpg-subtitle">${title} <span class="lpe-rpg-count">${records.length}</span></div>
+            ${records.length
+                ? `<ul class="lpe-rpg-list">${records.map(recordCard).join('')}</ul>`
+                : `<div class="lpe-rpg-empty">${emptyText}</div>`}`;
+    }
+
+    function gearTab(state) {
+        const inventory = state.inventory || [];
+        const equipment = inventory.filter((r) => r.kind === 'equipment');
+        const items = inventory.filter((r) => r.kind !== 'equipment' && r.kind !== 'skill');
+        const strip = EQUIP_SLOTS.map((slot) => {
+            const worn = equipment.find((r) => r.equipped && r.slot === slot);
+            return `
+                <div class="lpe-rpg-slot ${worn ? 'lpe-rpg-slot-filled' : ''}" title="${escapeHtml(SLOT_LABELS[slot] || slot)}${worn ? `: ${escapeHtml(worn.name)}` : ''}">
+                    <span class="lpe-rpg-micro">${escapeHtml(SLOT_LABELS[slot] || slot)}</span>
+                    <span class="lpe-rpg-slot-name">${worn ? escapeHtml(worn.name) : 'Empty'}</span>
+                </div>`;
+        }).join('');
+        const kindOptions = ITEM_KINDS.filter((k) => k !== 'skill');
+
+        return `
+            <div class="lpe-rpg-slots" aria-label="Equipped gear">${strip}</div>
+            ${listBlock('Equipment', equipment, 'No equipment')}
+            ${listBlock('Items', items, 'Bag is empty')}
+            ${drawerHtml('item', '+ Add Item / Gear', `
+                <div class="lpe-rpg-form-grid">
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="add-name" placeholder="Name" maxlength="80" aria-label="Item name">
+                    <select class="lpe-rpg-input" data-role="add-kind" aria-label="Kind">
+                        ${kindOptions.map((k) => `<option value="${k}">${KIND_LABELS[k]}</option>`).join('')}
+                    </select>
+                    <span class="lpe-rpg-inline">
+                        <span class="lpe-rpg-micro">Qty</span>
+                        <input type="number" class="lpe-rpg-input lpe-rpg-input-xs" data-role="add-qty" min="1" value="1" title="Quantity" aria-label="Quantity">
+                        <select class="lpe-rpg-input" data-role="add-slot" title="Slot (equipment only)" aria-label="Slot">
+                            ${EQUIP_SLOTS.map((s) => `<option value="${s}">${SLOT_LABELS[s] || s}</option>`).join('')}
+                        </select>
+                    </span>
+                    <select class="lpe-rpg-input" data-role="add-mod-key" aria-label="Modifier target">${modTargetOptions()}</select>
+                    <input type="number" class="lpe-rpg-input" data-role="add-mod-val" step="1" placeholder="Modifier (e.g. 2)" aria-label="Modifier amount">
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="add-desc" placeholder="Description (optional)" maxlength="160" aria-label="Description">
+                    <div class="lpe-rpg-form-actions lpe-rpg-span-2">
+                        <button type="button" class="lpe-rpg-btn lpe-rpg-btn-gold" data-action="add-item">Add to Bag</button>
+                    </div>
+                </div>`)}
+        `;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Skills tab                                                        */
+    /* ---------------------------------------------------------------- */
+
+    function skillsTab(state) {
+        const skills = (state.inventory || []).filter((r) => r.kind === 'skill');
+        return `
+            ${skills.length
+                ? `<ul class="lpe-rpg-list">${skills.map(recordCard).join('')}</ul>`
+                : '<div class="lpe-rpg-empty">No skills learned</div>'}
+            <div class="lpe-rpg-quick">
+                <div class="lpe-rpg-subtitle">+ Add Skill</div>
+                <div class="lpe-rpg-form-grid">
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="skill-name" placeholder="Skill name" maxlength="80" aria-label="Skill name">
+                    <select class="lpe-rpg-input" data-role="skill-mod-key" aria-label="Skill modifier target">${modTargetOptions()}</select>
+                    <input type="number" class="lpe-rpg-input" data-role="skill-mod-val" step="1" placeholder="Modifier (e.g. 1)" aria-label="Skill modifier amount">
+                    <input type="text" class="lpe-rpg-input lpe-rpg-span-2" data-role="skill-desc" placeholder="Description (optional)" maxlength="160" aria-label="Skill description">
+                    <div class="lpe-rpg-form-actions lpe-rpg-span-2">
+                        <button type="button" class="lpe-rpg-btn lpe-rpg-btn-gold" data-action="add-skill">Learn Skill</button>
+                    </div>
+                </div>
+            </div>`;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Tabs + drawers                                                    */
+    /* ---------------------------------------------------------------- */
+
+    function drawerHtml(key, label, content) {
+        const isOpen = Boolean(drawers[key]);
+        return `
+            <div class="lpe-rpg-drawer ${isOpen ? 'lpe-rpg-drawer-open' : ''}">
+                <button type="button" class="lpe-rpg-drawer-toggle" data-action="toggle-drawer" data-key="${key}" aria-expanded="${isOpen}">
+                    <span>${label}</span><span class="lpe-rpg-chevron" aria-hidden="true"></span>
+                </button>
+                ${isOpen ? `<div class="lpe-rpg-drawer-body">${content}</div>` : ''}
+            </div>`;
+    }
+
+    function tabsHtml(state) {
+        const inventory = state.inventory || [];
+        const counts = {
+            conditions: (state.conditions || []).length,
+            gear: inventory.filter((r) => r.kind !== 'skill').length,
+            skills: inventory.filter((r) => r.kind === 'skill').length,
+        };
+        if (!TABS.some((t) => t.id === activeTab)) activeTab = TABS[0].id;
+        const bar = TABS.map((t) => `
+            <button type="button" class="lpe-rpg-tab ${t.id === activeTab ? 'lpe-rpg-tab-active' : ''}" role="tab"
+                    id="lpe-rpg-tab-${t.id}" aria-selected="${t.id === activeTab}" aria-controls="lpe-rpg-tabpanel"
+                    tabindex="${t.id === activeTab ? '0' : '-1'}" data-action="tab" data-key="${t.id}">
+                <span class="lpe-rpg-tab-label">${escapeHtml(t.label)}</span>
+                <span class="lpe-rpg-count">${counts[t.id]}</span>
+            </button>`).join('');
+        const content = activeTab === 'gear' ? gearTab(state)
+            : activeTab === 'skills' ? skillsTab(state)
+                : conditionsTab(state);
+        return `
+            <section class="lpe-rpg-section lpe-rpg-tabs-wrap">
+                <div class="lpe-rpg-tabs" role="tablist" aria-label="Sheet sections">${bar}</div>
+                <div class="lpe-rpg-tabpanel" id="lpe-rpg-tabpanel" role="tabpanel" aria-labelledby="lpe-rpg-tab-${activeTab}">${content}</div>
+            </section>`;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Render                                                            */
+    /* ---------------------------------------------------------------- */
 
     function render() {
         if (!panel || !body) return;
@@ -359,21 +657,60 @@ export function createRpgUi({ store, getLpeName } = {}) {
             conditions: state.conditions,
         });
 
+        panel.classList.toggle('lpe-rpg-panel-docked', railAttached);
         const sub = panel.querySelector('.lpe-rpg-sub');
-        if (sub) {
-            let name = '';
-            try { name = typeof getLpeName === 'function' ? String(getLpeName() || '') : ''; } catch { name = ''; }
-            sub.textContent = name ? `· ${name}` : '';
-        }
+        if (sub) sub.textContent = `· ${characterName()}`;
 
-        body.innerHTML = `${progressionHtml(state)}${attributesHtml(state, effective)}${conditionsHtml(state)}${inventoryHtml(state)}`;
+        captureDrafts();
+        const scroll = body.scrollTop;
+        const focusKey = focusSignature(document.activeElement);
+
+        body.innerHTML = `${bannerHtml(state)}${resourcesHtml(state, effective)}${attributesHtml(state, effective)}${tabsHtml(state)}`;
+
+        restoreDrafts();
+        body.scrollTop = scroll;
+        restoreFocus(focusKey);
+    }
+
+    function focusSignature(el) {
+        if (!el || !body?.contains(el)) return null;
+        const d = el.dataset || {};
+        if (d.action) return `[data-action="${d.action}"]${d.key ? `[data-key="${d.key}"]` : ''}${d.delta ? `[data-delta="${d.delta}"]` : ''}${d.id ? `[data-id="${CSS?.escape ? CSS.escape(d.id) : d.id}"]` : ''}`;
+        if (d.field) return `[data-field="${d.field}"]${d.key ? `[data-key="${d.key}"]` : ''}`;
+        if (d.role) return `[data-role="${d.role}"]`;
+        return null;
+    }
+
+    function restoreFocus(selector) {
+        if (!selector) return;
+        try {
+            body.querySelector(selector)?.focus({ preventScroll: true });
+        } catch { /* ignore invalid selectors */ }
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Events                                                            */
+    /* ---------------------------------------------------------------- */
+
+    function allocate(key) {
+        if (!ATTR_KEYS.includes(key)) return;
+        store.mutate((s) => {
+            const spent = spendStatPoints(s.progression, 1);
+            if (!spent.ok) return s;
+            s.progression = spent.progression;
+            s.attributes[key] = Math.max(0, (s.attributes[key] || 0) + 1);
+            return s;
+        });
     }
 
     function onClick(event) {
         const btn = event.target.closest('[data-action]');
-        if (!btn || !panel?.contains(btn)) return;
+        if (!btn || !panel?.contains(btn) || btn.disabled) return;
         const action = btn.dataset.action;
         const id = btn.dataset.id;
+        const key = btn.dataset.key;
+
+        if (resetArmed && action !== 'reset' && action !== 'reset-confirm' && action !== 'reset-cancel') disarmReset();
 
         try {
             switch (action) {
@@ -381,90 +718,96 @@ export function createRpgUi({ store, getLpeName } = {}) {
                     close();
                     return;
                 case 'reset':
+                    if (resetArmed) { disarmReset(); store.reset(); } else armReset();
+                    break;
+                case 'reset-confirm':
+                    disarmReset();
                     store.reset();
                     break;
+                case 'reset-cancel':
+                    disarmReset();
+                    break;
+                case 'tab':
+                    if (TABS.some((t) => t.id === key)) activeTab = key;
+                    break;
+                case 'toggle-drawer':
+                    if (key in drawers) drawers[key] = !drawers[key];
+                    break;
                 case 'add-xp': {
-                    const input = panel.querySelector('[data-role="xp-input"]');
-                    const amount = Math.max(0, Number(input?.value) || 0);
+                    const amount = Math.max(0, Math.trunc(Number(draftValue('xp-input')) || 0));
+                    if (!amount) return;
                     store.mutate((s) => {
                         s.progression = addXp(s.progression, amount).progression;
                         return s;
                     });
                     break;
                 }
-                case 'alloc': {
-                    const select = panel.querySelector('[data-role="alloc-attr"]');
-                    const key = select?.value;
+                case 'alloc':
+                    // Legacy single-select allocation; kept for compatibility.
+                    allocate(draftValue('alloc-attr') || key);
+                    break;
+                case 'alloc-key':
+                    allocate(key);
+                    break;
+                case 'res-delta': {
+                    const delta = Math.trunc(Number(btn.dataset.delta) || 0);
+                    if (!RESOURCE_KEYS.includes(key) || !delta) return;
                     store.mutate((s) => {
-                        const spent = spendStatPoints(s.progression, 1);
-                        if (!spent.ok) return s;
-                        s.progression = spent.progression;
-                        s.attributes[key] = Math.max(0, (s.attributes[key] || 0) + 1);
+                        const eff = computeEffectiveStats(s.attributes, s.resources, s.inventory, { conditions: s.conditions }).resources[key];
+                        const cur = Math.max(0, Math.min(eff.max, eff.cur + delta));
+                        s.resources[key] = { ...s.resources[key], cur };
                         return s;
                     });
                     break;
                 }
                 case 'add-item': {
-                    const name = panel.querySelector('[data-role="add-name"]')?.value?.trim();
-                    if (!name) return;
-                    const kind = panel.querySelector('[data-role="add-kind"]')?.value || 'item';
-                    const qty = Math.max(1, Number(panel.querySelector('[data-role="add-qty"]')?.value) || 1);
-                    const slot = panel.querySelector('[data-role="add-slot"]')?.value || 'accessory';
-                    const description = panel.querySelector('[data-role="add-desc"]')?.value?.trim() || '';
+                    const name = draftValue('add-name')?.trim();
+                    if (!name) { panel.querySelector('[data-role="add-name"]')?.focus(); return; }
+                    const kind = draftValue('add-kind') || 'item';
+                    const qty = Math.max(1, Math.trunc(Number(draftValue('add-qty')) || 1));
+                    const slot = draftValue('add-slot') || 'accessory';
+                    const description = draftValue('add-desc')?.trim() || '';
+                    const mods = buildMods(draftValue('add-mod-key'), draftValue('add-mod-val'));
                     const result = addItem(store.getState().inventory, {
-                        name, kind, qty, slot, description,
+                        name, kind, qty, slot, description, ...(mods ? { mods } : {}),
                     });
                     store.mutate((s) => { s.inventory = result.inventory; return s; });
+                    clearDrafts('add-');
                     break;
                 }
-                case 'equip': {
-                    store.mutate((s) => {
-                        const r = equipItem(s.inventory, id);
-                        if (r.ok) s.inventory = r.inventory;
-                        return s;
+                case 'add-skill': {
+                    const name = draftValue('skill-name')?.trim();
+                    if (!name) { panel.querySelector('[data-role="skill-name"]')?.focus(); return; }
+                    const description = draftValue('skill-desc')?.trim() || '';
+                    const mods = buildMods(draftValue('skill-mod-key'), draftValue('skill-mod-val'));
+                    const result = addItem(store.getState().inventory, {
+                        name, kind: 'skill', description, ...(mods ? { mods } : {}),
                     });
+                    store.mutate((s) => { s.inventory = result.inventory; return s; });
+                    clearDrafts('skill-');
                     break;
                 }
-                case 'unequip': {
-                    store.mutate((s) => {
-                        const r = unequipItem(s.inventory, id);
-                        if (r.ok) s.inventory = r.inventory;
-                        return s;
-                    });
-                    break;
-                }
-                case 'use': {
-                    store.mutate((s) => {
-                        const r = useItem(s.inventory, id);
-                        if (r.ok) s.inventory = r.inventory;
-                        return s;
-                    });
-                    break;
-                }
-                case 'split': {
-                    store.mutate((s) => {
-                        const r = splitStack(s.inventory, id, 1);
-                        if (r.ok) s.inventory = r.inventory;
-                        return s;
-                    });
-                    break;
-                }
+                case 'equip':
+                case 'unequip':
+                case 'use':
+                case 'split':
                 case 'drop': {
+                    const op = { equip: equipItem, unequip: unequipItem, use: useItem, split: (inv, rid) => splitStack(inv, rid, 1), drop: removeItem }[action];
                     store.mutate((s) => {
-                        const r = removeItem(s.inventory, id);
+                        const r = op(s.inventory, id);
                         if (r.ok) s.inventory = r.inventory;
                         return s;
                     });
                     break;
                 }
                 case 'add-condition': {
-                    const name = panel.querySelector('[data-role="cond-name"]')?.value?.trim();
-                    if (!name) return;
-                    const kind = panel.querySelector('[data-role="cond-kind"]')?.value || 'status';
-                    const unit = panel.querySelector('[data-role="cond-unit"]')?.value || 'turns';
+                    const name = draftValue('cond-name')?.trim();
+                    if (!name) { panel.querySelector('[data-role="cond-name"]')?.focus(); return; }
+                    const kind = draftValue('cond-kind') || 'status';
+                    const unit = draftValue('cond-unit') || 'turns';
                     const stackable = Boolean(panel.querySelector('[data-role="cond-stackable"]')?.checked);
-                    const description = panel.querySelector('[data-role="cond-desc"]')?.value?.trim() || '';
-                    const rawDuration = Math.max(1, Number(panel.querySelector('[data-role="cond-remaining"]')?.value) || 1);
+                    const description = draftValue('cond-desc')?.trim() || '';
+                    const rawDuration = Math.max(1, Math.trunc(Number(draftValue('cond-remaining')) || 1));
                     store.addCondition({
                         name,
                         kind,
@@ -474,14 +817,15 @@ export function createRpgUi({ store, getLpeName } = {}) {
                         duration: unit === 'permanent' ? null : rawDuration,
                         description,
                     });
+                    clearDrafts('cond-');
                     break;
                 }
                 case 'remove-condition':
                     if (id) store.removeCondition(id);
                     break;
                 case 'tick-conditions': {
-                    const amount = Math.max(1, Number(panel.querySelector('[data-role="tick-amount"]')?.value) || 1);
-                    const unit = panel.querySelector('[data-role="tick-unit"]')?.value || 'all';
+                    const amount = Math.max(1, Math.trunc(Number(draftValue('tick-amount')) || 1));
+                    const unit = draftValue('tick-unit') || 'all';
                     store.tickConditions(amount, unit === 'all' ? {} : { unit });
                     break;
                 }
@@ -494,6 +838,30 @@ export function createRpgUi({ store, getLpeName } = {}) {
             render();
         } catch (error) {
             console.error('[LPE-RPG] action failed:', action, error);
+        }
+    }
+
+    function onKeydown(event) {
+        if (event.key === 'Escape') {
+            if (resetArmed) { disarmReset(); render(); } else close();
+            event.stopPropagation();
+            return;
+        }
+        const tab = event.target.closest?.('.lpe-rpg-tab');
+        if (tab && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+            event.preventDefault();
+            const idx = TABS.findIndex((t) => t.id === activeTab);
+            const next = TABS[(idx + (event.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length];
+            activeTab = next.id;
+            render();
+            body?.querySelector(`[data-action="tab"][data-key="${next.id}"]`)?.focus();
+            return;
+        }
+        if (event.key === 'Enter' && event.target.matches?.('input[data-role]')) {
+            const role = event.target.dataset.role;
+            const map = { 'xp-input': 'add-xp', 'add-name': 'add-item', 'skill-name': 'add-skill', 'cond-name': 'add-condition', 'tick-amount': 'tick-conditions' };
+            const target = map[role] && panel.querySelector(`[data-action="${map[role]}"]`);
+            if (target) { event.preventDefault(); target.click(); }
         }
     }
 
@@ -550,5 +918,5 @@ export function createRpgUi({ store, getLpeName } = {}) {
         }
     }
 
-    return { mount, render, open: openPanel, close, toggle, destroy, isOpen: () => open };
+    return { mount, render, open: openPanel, close, toggle, destroy, setRailAttached, isOpen: () => open };
 }

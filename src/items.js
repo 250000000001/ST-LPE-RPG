@@ -9,10 +9,51 @@
  * plus a result object, so they are trivially unit-testable under Node.
  */
 
+import { createLegacyAliasMap } from './localization.js';
+
 export const ATTR_KEYS = Object.freeze(['str', 'dex', 'con', 'int', 'spi']);
 export const RESOURCE_KEYS = Object.freeze(['hp', 'mp', 'sp']);
 export const ITEM_KINDS = Object.freeze(['item', 'equipment', 'consumable', 'skill']);
 export const EQUIP_SLOTS = Object.freeze(['weapon', 'offhand', 'armor', 'head', 'accessory', 'trinket']);
+
+export const ATTR_LABELS = Object.freeze({ str: 'Strength', dex: 'Agility', con: 'Constitution', int: 'Intelligence', spi: 'Spirit' });
+export const ATTR_SHORT_LABELS = Object.freeze({ str: 'STR', dex: 'DEX', con: 'CON', int: 'INT', spi: 'SPI' });
+export const RESOURCE_LABELS = Object.freeze({ hp: 'HP', mp: 'MP', sp: 'SP' });
+export const KIND_LABELS = Object.freeze({ item: 'Item', equipment: 'Equipment', consumable: 'Consumable', skill: 'Skill' });
+export const SLOT_LABELS = Object.freeze({ weapon: 'Weapon', offhand: 'Off-Hand', armor: 'Armor', head: 'Head', accessory: 'Accessory', trinket: 'Trinket' });
+
+const ATTRIBUTE_ALIASES = createLegacyAliasMap([
+    ...Object.entries(ATTR_LABELS).map(([key, label]) => [label.toLowerCase(), key]),
+    ['dexterity', 'dex'],
+    ['\u529b\u91cf', 'str'],
+    ['\u654f\u6377', 'dex'],
+    ['\u4f53\u8d28', 'con'],
+    ['\u667a\u529b', 'int'],
+    ['\u7cbe\u795e', 'spi'],
+]);
+const RESOURCE_ALIASES = createLegacyAliasMap([
+    ['\u751f\u547d', 'hp'],
+    ['\u751f\u547d\u503c', 'hp'],
+    ['\u9b54\u529b', 'mp'],
+    ['\u6cd5\u529b', 'mp'],
+    ['\u4f53\u529b', 'sp'],
+    ['\u7cbe\u529b', 'sp'],
+]);
+const KIND_ALIASES = createLegacyAliasMap([
+    ['\u7269\u54c1', 'item'],
+    ['\u88c5\u5907', 'equipment'],
+    ['\u6d88\u8017\u54c1', 'consumable'],
+    ['\u6280\u80fd', 'skill'],
+]);
+const SLOT_ALIASES = createLegacyAliasMap([
+    ['off-hand', 'offhand'],
+    ['\u6b66\u5668', 'weapon'],
+    ['\u526f\u624b', 'offhand'],
+    ['\u62a4\u7532', 'armor'],
+    ['\u5934\u90e8', 'head'],
+    ['\u9970\u54c1', 'accessory'],
+    ['\u5947\u7269', 'trinket'],
+]);
 
 let idSeq = 0;
 
@@ -44,14 +85,72 @@ function toText(value, fallback = '') {
     return String(value);
 }
 
+function normalizeKey(raw, keys, aliases) {
+    if (typeof raw !== 'string') return undefined;
+    const key = raw.trim().toLowerCase();
+    return keys.includes(key) ? key : aliases.get(key);
+}
+
+function normalizeKeys(raw, keys, aliases) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [name, value] of Object.entries(raw)) {
+        const key = normalizeKey(name, keys, aliases);
+        // An exact canonical key takes precedence when mixed with aliases.
+        if (key && (name === key || !Object.hasOwn(out, key))) out[key] = value;
+    }
+    return out;
+}
+
+export function normalizeAttributeKeys(raw) {
+    return normalizeKeys(raw, ATTR_KEYS, ATTRIBUTE_ALIASES);
+}
+
+export function normalizeResourceKeys(raw) {
+    return normalizeKeys(raw, RESOURCE_KEYS, RESOURCE_ALIASES);
+}
+
+const RESOURCE_FIELD_ALIASES = createLegacyAliasMap([
+    ['\u5f53\u524d', 'cur'],
+    ['current', 'cur'],
+    ['\u4e0a\u9650', 'max'],
+    ['maximum', 'max'],
+]);
+
+function normalizeResourceEntry(entry) {
+    if (!entry || typeof entry !== 'object') return entry;
+    return normalizeKeys(entry, ['cur', 'max'], RESOURCE_FIELD_ALIASES);
+}
+
+export function resourceCurrent(entry) {
+    const normalized = normalizeResourceEntry(entry);
+    if (normalized?.cur !== undefined) return normalized.cur;
+    if (entry?.current !== undefined) return entry.current;
+    return entry?.['\u5f53\u524d'];
+}
+
+export function resourceMaximum(entry) {
+    const normalized = normalizeResourceEntry(entry);
+    if (normalized?.max !== undefined) return normalized.max;
+    return entry?.['\u4e0a\u9650'];
+}
+
+function normalizeSlot(raw) {
+    const slot = toText(raw).trim();
+    return normalizeKey(slot, EQUIP_SLOTS, SLOT_ALIASES) ?? slot;
+}
+
 export function normalizeMods(mods) {
     const source = mods && typeof mods === 'object' ? mods : {};
-    const srcAttr = source.attributes && typeof source.attributes === 'object' ? source.attributes : {};
-    const srcRes = source.resources && typeof source.resources === 'object' ? source.resources : {};
+    const srcAttr = normalizeAttributeKeys(source.attributes);
+    const srcRes = normalizeResourceKeys(source.resources);
     const attributes = {};
     for (const key of ATTR_KEYS) attributes[key] = toInt(srcAttr[key] ?? 0, 0);
     const resources = {};
-    for (const key of RESOURCE_KEYS) resources[key] = toInt(srcRes[key] ?? 0, 0);
+    for (const key of RESOURCE_KEYS) {
+        const entry = srcRes[key];
+        resources[key] = toInt(resourceMaximum(entry) ?? resourceCurrent(entry) ?? entry, 0);
+    }
     return { attributes, resources };
 }
 
@@ -59,7 +158,7 @@ export function normalizeMods(mods) {
  * Normalize a single item/equipment/skill record.
  */
 export function createItemRecord(raw = {}) {
-    const kind = ITEM_KINDS.includes(raw.kind) ? raw.kind : 'item';
+    const kind = normalizeKey(raw.kind, ITEM_KINDS, KIND_ALIASES) ?? 'item';
     const isSkill = kind === 'skill';
     const isEquipment = kind === 'equipment';
 
@@ -85,7 +184,7 @@ export function createItemRecord(raw = {}) {
         kind,
         qty,
         equipped: isEquipment ? Boolean(raw.equipped) : false,
-        slot: isEquipment ? (toText(raw.slot, '').trim() || 'accessory') : null,
+        slot: isEquipment ? (normalizeSlot(raw.slot) || 'accessory') : null,
         durability,
         maxDurability,
         charges,
@@ -197,7 +296,7 @@ export function equipItem(inventory, id, slot) {
     if (idx < 0) return { ok: false, error: 'not-found', inventory: list };
     if (list[idx].kind !== 'equipment') return { ok: false, error: 'not-equipment', inventory: list };
 
-    const targetSlot = toText(slot, '').trim() || list[idx].slot || 'accessory';
+    const targetSlot = normalizeSlot(slot) || list[idx].slot || 'accessory';
     for (let i = 0; i < list.length; i++) {
         if (i === idx) continue;
         const r = list[i];
