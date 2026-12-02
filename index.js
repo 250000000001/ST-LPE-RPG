@@ -19,6 +19,7 @@
 
 import { createRpgStateStore } from './src/state.js';
 import { createRpgUi } from './src/ui.js';
+import { createRpgV2Bridge } from './src/v2Adapter.js';
 
 const MODULE_NAME = 'lpe_rpg';
 const LOG_PREFIX = '[LPE-RPG]';
@@ -71,6 +72,20 @@ function init() {
     }
 
     const store = createRpgStateStore({ adapter: createAdapter() });
+    let v2Bridge;
+    const v2Api = globalThis.__lpeV2Api;
+    if (v2Api?.version === 2) {
+        try {
+            v2Bridge = createRpgV2Bridge({ v2Api, store, resolveIdentity() {
+                const chat = getContextSafe()?.chat;
+                if (!Array.isArray(chat) || !chat.length) return undefined;
+                const index = chat.findLastIndex(message => message?.is_user === false);
+                return v2Api.bindMessage?.(index < 0 ? chat.length - 1 : index);
+            } });
+        } catch (error) { console.warn(`${LOG_PREFIX} v2 initialization failed:`, error.message); }
+    } else {
+        console.warn(`${LOG_PREFIX} LPE v2 unavailable; using standalone state.`);
+    }
     const ui = createRpgUi({ store, getLpeName: getLpeUserName });
     ui.mount();
 
@@ -140,6 +155,7 @@ function init() {
     // Read-only/lightweight public API for other extensions and debugging.
     globalThis.__lpeRpgApi = {
         version: 2,
+        ...(v2Bridge ? { v2: v2Bridge } : {}),
         getState: () => store.getState(),
         setState: (next) => store.setState(next),
         getEffectiveStats: () => store.effectiveStats(),
@@ -161,6 +177,7 @@ function init() {
     };
 
     globalThis.__lpeRpgDispose = () => {
+        v2Bridge?.dispose();
         for (const [eventName, handler] of listeners.splice(0)) {
             try { eventSource?.removeListener?.(eventName, handler); } catch { /* ignore */ }
         }
