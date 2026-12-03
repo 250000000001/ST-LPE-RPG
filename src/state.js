@@ -29,7 +29,11 @@ import {
     RESOURCE_KEYS,
     computeEffectiveStats,
     makeId,
+    normalizeAttributeKeys,
     normalizeInventory,
+    normalizeResourceKeys,
+    resourceCurrent,
+    resourceMaximum,
 } from './items.js';
 import {
     addOrUpdateCondition,
@@ -64,7 +68,7 @@ function num(value, fallback = 0) {
 }
 
 function normalizeAttributes(raw) {
-    const source = raw && typeof raw === 'object' ? raw : {};
+    const source = normalizeAttributeKeys(raw);
     const out = {};
     for (const key of ATTR_KEYS) out[key] = Math.max(0, toInt(source[key], 0));
     return out;
@@ -82,13 +86,13 @@ function normalizeFlags(raw) {
 }
 
 function normalizeResources(raw) {
-    const source = raw && typeof raw === 'object' ? raw : {};
+    const source = normalizeResourceKeys(raw);
     const out = {};
     for (const key of RESOURCE_KEYS) {
         const entry = source[key];
-        const baseMax = typeof entry === 'object' && entry !== null ? toInt(entry.max, 0) : toInt(entry, 0);
+        const baseMax = toInt(resourceMaximum(entry) ?? entry, 0);
         const max = Math.max(1, baseMax);
-        const cur = Math.min(max, Math.max(0, toInt(entry?.cur, max)));
+        const cur = Math.min(max, Math.max(0, toInt(resourceCurrent(entry), max)));
         out[key] = { cur, max };
     }
     return out;
@@ -114,7 +118,7 @@ export function normalizeRpgState(raw) {
     const source = raw && typeof raw === 'object' ? raw : {};
     return {
         version: RPG_STATE_VERSION,
-        progression: normalizeProgression(source.progression),
+        progression: normalizeProgression(source.progression ?? source),
         attributes: normalizeAttributes(source.attributes),
         resources: normalizeResources(source.resources),
         inventory: normalizeInventory(source.inventory),

@@ -13,12 +13,13 @@
  * Boundaries:
  *  - Does NOT modify LPE's world/Atlas, health doll, cast/quest/news trackers,
  *    <lpe_tail>/<lpe_receipt>/LPE Clerk loop, or rail/drawer/HUD layout.
- *  - Reads window.__lpeApi (read-only) when present; safe standalone fallback.
+ *  - Uses window.__lpeApi for the rail when present and supports standalone use.
  *  - No prompt mutation; no automatic background ticking (ticks are explicit).
  */
 
 import { createRpgStateStore } from './src/state.js';
 import { createRpgUi } from './src/ui.js';
+import { createRpgV2Bridge } from './src/v2Adapter.js';
 
 const MODULE_NAME = 'lpe_rpg';
 const LOG_PREFIX = '[LPE-RPG]';
@@ -71,14 +72,78 @@ function init() {
     }
 
     const store = createRpgStateStore({ adapter: createAdapter() });
-    const ui = createRpgUi({ store, getLpeName: getLpeUserName });
-    ui.mount();
+    let v2Bridge;
+    const v2Api = globalThis.__lpeV2Api;
+    if (v2Api?.version === 2) {
+        try {
+            v2Bridge = createRpgV2Bridge({ v2Api, store, resolveIdentity() {
+                const chat = getContextSafe()?.chat;
+                if (!Array.isArray(chat) || !chat.length) return undefined;
+                const index = chat.findLastIndex(message => message?.is_user === false);
+                return v2Api.bindMessage?.(index < 0 ? chat.length - 1 : index);
+            } });
+        } catch (error) { console.warn(`${LOG_PREFIX} v2 initialization failed:`, error.message); }
+    } else {
+        console.warn(`${LOG_PREFIX} LPE v2 unavailable; using standalone state.`);
+    }
+    const ui = createRpgUi({
+        store,
+        getLpeName: getLpeUserName,
+        onOpenChange: () => {
+            try {
+                globalThis.__lpeApi?.syncRailExtensions?.();
+            } catch (error) {
+                console.warn(`${LOG_PREFIX} failed to sync rail:`, error);
+            }
+        },
+    });
+    let railApi;
+    let panelRegistered = false;
+    let $settings;
 
-    // Optional settings entry inside the Extensions panel.
-    try {
+    function registerPanelBridge() {
+        const api = globalThis.__lpeApi;
+        if (panelRegistered || typeof api?.registerPanel !== 'function') return false;
+        panelRegistered = api.registerPanel({
+            id: 'rpg',
+            close: () => ui.close(),
+            getElement: () => ui.getElement?.() ?? null,
+        }) !== false;
+        return panelRegistered;
+    }
+
+    function attachRail() {
+        if (!railApi) {
+            const api = globalThis.__lpeApi;
+            if (typeof api?.registerRailAction !== 'function') return false;
+            try {
+                const registered = api.registerRailAction({
+                    id: 'rpg',
+                    title: 'RPG Sheet',
+                    icon: 'fa-shield-halved',
+                    order: 10,
+                    onClick: () => ui.toggle(),
+                    isActive: () => ui.isOpen(),
+                });
+                if (registered === false) return false;
+            } catch (error) {
+                console.warn(`${LOG_PREFIX} failed to register rail action:`, error);
+                return false;
+            }
+            railApi = api;
+        }
+        if (!globalThis.document?.getElementById('lpe_rail')) return false;
+        ui.setRailAttached?.(true);
+        $settings?.remove();
+        $settings = undefined;
+        return true;
+    }
+
+    function mountSettings() {
         const $ = globalThis.jQuery;
-        if ($) {
-            const $block = $(`
+        if (!$) return;
+        try {
+            $settings = $(`
                 <div class="lpe-rpg-settings">
                     <div class="inline-drawer">
                         <div class="inline-drawer-toggle inline-drawer-header">
@@ -92,14 +157,19 @@ function init() {
                     </div>
                 </div>
             `);
-            $block.find('.lpe-rpg-settings-open').on('click', () => ui.open());
+            $settings.find('.lpe-rpg-settings-open').on('click', () => ui.open());
             const anchor = $('#extensions_settings');
-            if (anchor.length) anchor.append($block);
-            else $('#extensions_settings2').append($block);
+            (anchor.length ? anchor : $('#extensions_settings2')).append($settings);
+        } catch (error) {
+            console.warn(`${LOG_PREFIX} failed to mount settings entry:`, error);
         }
-    } catch (error) {
-        console.warn(`${LOG_PREFIX} failed to mount settings entry:`, error);
     }
+
+    globalThis.addEventListener?.('lpe:rail-ready', attachRail);
+    globalThis.addEventListener?.('lpe:control-center-ready', registerPanelBridge);
+    if (!attachRail()) mountSettings();
+    ui.mount();
+    registerPanelBridge();
 
     const ctx = getContextSafe();
     const eventSource = ctx?.eventSource;
@@ -140,6 +210,7 @@ function init() {
     // Read-only/lightweight public API for other extensions and debugging.
     globalThis.__lpeRpgApi = {
         version: 2,
+        ...(v2Bridge ? { v2: v2Bridge } : {}),
         getState: () => store.getState(),
         setState: (next) => store.setState(next),
         getEffectiveStats: () => store.effectiveStats(),
@@ -161,6 +232,12 @@ function init() {
     };
 
     globalThis.__lpeRpgDispose = () => {
+        globalThis.removeEventListener?.('lpe:rail-ready', attachRail);
+        globalThis.removeEventListener?.('lpe:control-center-ready', registerPanelBridge);
+        try { (railApi ?? globalThis.__lpeApi)?.unregisterPanel?.('rpg'); } catch { /* ignore */ }
+        try { railApi?.unregisterRailAction?.('rpg'); } catch { /* ignore */ }
+        $settings?.remove();
+        v2Bridge?.dispose();
         for (const [eventName, handler] of listeners.splice(0)) {
             try { eventSource?.removeListener?.(eventName, handler); } catch { /* ignore */ }
         }
