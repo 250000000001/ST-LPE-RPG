@@ -107,6 +107,7 @@
    -------------------------------------------------------------------------- */
 
 .lpe-rpg-panel {
+    box-sizing: border-box;
     position: fixed;
     right: 18px;
     bottom: 68px;
@@ -172,6 +173,33 @@
     background:
         linear-gradient(90deg, rgba(212, 175, 95, 0.14), rgba(124, 108, 240, 0.08) 55%, rgba(21, 18, 32, 0.9));
     flex-shrink: 0;
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+}
+
+.lpe-rpg-head button,
+.lpe-rpg-head input,
+.lpe-rpg-head a {
+    cursor: pointer;
+}
+
+.lpe-rpg-panel.is-dragging {
+    transition: none;
+}
+
+.lpe-rpg-panel.is-dragging,
+.lpe-rpg-panel.is-dragged {
+    animation: none;
+    transform: none;
+}
+
+.lpe-rpg-panel.is-dragged {
+    max-height: min(82vh, calc(100vh - 16px));
+}
+
+.lpe-rpg-panel.is-dragging .lpe-rpg-head {
+    cursor: grabbing;
 }
 
 .lpe-rpg-title {

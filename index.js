@@ -98,7 +98,19 @@ function init() {
         },
     });
     let railApi;
+    let panelRegistered = false;
     let $settings;
+
+    function registerPanelBridge() {
+        const api = globalThis.__lpeApi;
+        if (panelRegistered || typeof api?.registerPanel !== 'function') return false;
+        panelRegistered = api.registerPanel({
+            id: 'rpg',
+            close: () => ui.close(),
+            getElement: () => ui.getElement?.() ?? null,
+        }) !== false;
+        return panelRegistered;
+    }
 
     function attachRail() {
         if (!railApi) {
@@ -154,8 +166,10 @@ function init() {
     }
 
     globalThis.addEventListener?.('lpe:rail-ready', attachRail);
+    globalThis.addEventListener?.('lpe:control-center-ready', registerPanelBridge);
     if (!attachRail()) mountSettings();
     ui.mount();
+    registerPanelBridge();
 
     const ctx = getContextSafe();
     const eventSource = ctx?.eventSource;
@@ -219,6 +233,8 @@ function init() {
 
     globalThis.__lpeRpgDispose = () => {
         globalThis.removeEventListener?.('lpe:rail-ready', attachRail);
+        globalThis.removeEventListener?.('lpe:control-center-ready', registerPanelBridge);
+        try { (railApi ?? globalThis.__lpeApi)?.unregisterPanel?.('rpg'); } catch { /* ignore */ }
         try { railApi?.unregisterRailAction?.('rpg'); } catch { /* ignore */ }
         $settings?.remove();
         v2Bridge?.dispose();

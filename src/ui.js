@@ -135,6 +135,72 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
     let resetTimer = null;
     const drawers = { condition: false, item: false };
     let drafts = {};
+    let dragState = null;
+
+    function resetDragPosition() {
+        if (!panel) return;
+        panel.style.left = '';
+        panel.style.top = '';
+        panel.style.right = '';
+        panel.style.bottom = '';
+        panel.classList.remove('is-dragging', 'is-dragged');
+        dragState = null;
+    }
+
+    function onGlobalPanelOpen(event) {
+        const openedId = String(event?.detail?.id || '').trim();
+        if (openedId && openedId !== 'rpg' && open) close();
+    }
+
+    function onHeaderPointerDown(event) {
+        if (!panel || event.button !== 0 || event.isPrimary === false) return;
+        if (event.target?.closest?.('button, input, select, textarea, a, label')) return;
+        const rect = panel.getBoundingClientRect?.();
+        if (!rect) return;
+        dragState = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            origLeft: rect.left,
+            origTop: rect.top,
+            width: Math.max(panel.offsetWidth || 0, rect.width || 0) || 440,
+            height: Math.max(panel.offsetHeight || 0, rect.height || 0) || 520,
+            moved: false,
+        };
+        event.currentTarget?.setPointerCapture?.(event.pointerId);
+    }
+
+    function onHeaderPointerMove(event) {
+        if (!panel || !dragState || event.pointerId !== dragState.pointerId) return;
+        const dx = event.clientX - dragState.startX;
+        const dy = event.clientY - dragState.startY;
+        if (!dragState.moved && Math.hypot(dx, dy) < 5) return;
+        dragState.moved = true;
+        panel.classList.add('is-dragging', 'is-dragged');
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
+        const vw = globalThis.window?.innerWidth || 1280;
+        const vh = globalThis.window?.innerHeight || 720;
+        const curRect = panel.getBoundingClientRect?.();
+        const curW = Math.max(panel.offsetWidth || 0, curRect?.width || 0) || dragState.width;
+        const curH = Math.max(panel.offsetHeight || 0, curRect?.height || 0) || dragState.height;
+        const maxLeft = Math.floor(Math.max(8, vw - curW - 8));
+        const maxTop = Math.floor(Math.max(8, vh - curH - 8));
+        const nextLeft = Math.floor(Math.max(8, Math.min(maxLeft, dragState.origLeft + dx)));
+        const nextTop = Math.floor(Math.max(8, Math.min(maxTop, dragState.origTop + dy)));
+        panel.style.left = `${nextLeft}px`;
+        panel.style.top = `${nextTop}px`;
+    }
+
+    function onHeaderPointerUp(event) {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        panel?.classList.remove('is-dragging');
+        dragState = null;
+    }
+
+    function onPanelPointerDown() {
+        try { globalThis.__lpeApi?.bringPanelToFront?.('rpg'); } catch { /* ignore */ }
+    }
 
     function setRailAttached(attached) {
         railAttached = Boolean(attached);
@@ -173,6 +239,19 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
         panel.addEventListener('click', onClick);
         panel.addEventListener('change', onChange);
         panel.addEventListener('keydown', onKeydown);
+        panel.addEventListener('pointerdown', onPanelPointerDown);
+        const headEl = panel.querySelector('.lpe-rpg-head');
+        if (headEl) {
+            headEl.addEventListener('pointerdown', onHeaderPointerDown);
+            headEl.addEventListener('pointermove', onHeaderPointerMove);
+            headEl.addEventListener('pointerup', onHeaderPointerUp);
+            headEl.addEventListener('pointercancel', onHeaderPointerUp);
+            headEl.addEventListener('dblclick', (event) => {
+            if (event.target?.closest?.('button, input, select, textarea, a, label')) return;
+            resetDragPosition();
+        });
+        }
+        globalThis.addEventListener?.('lpe:panel-open', onGlobalPanelOpen);
 
         document.body.appendChild(fab);
         document.body.appendChild(panel);
@@ -185,6 +264,10 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
         open = true;
         panel.hidden = false;
         fab?.classList.add('lpe-rpg-fab-hidden');
+        try {
+            globalThis.__lpeApi?.notifyPanelOpened?.('rpg');
+            globalThis.__lpeApi?.bringPanelToFront?.('rpg');
+        } catch { /* ignore */ }
         render();
         if (changed) onOpenChange?.(true);
     }
@@ -193,6 +276,8 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
         if (!open) return;
         open = false;
         disarmReset();
+        dragState = null;
+        panel?.classList?.remove?.('is-dragging');
         if (panel) panel.hidden = true;
         fab?.classList.remove('lpe-rpg-fab-hidden');
         onOpenChange?.(false);
@@ -206,6 +291,7 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
     function destroy() {
         close();
         disarmReset();
+        globalThis.removeEventListener?.('lpe:panel-open', onGlobalPanelOpen);
         mounted = false;
         fab?.remove();
         panel?.remove();
@@ -918,5 +1004,5 @@ export function createRpgUi({ store, getLpeName, onOpenChange } = {}) {
         }
     }
 
-    return { mount, render, open: openPanel, close, toggle, destroy, setRailAttached, isOpen: () => open };
+    return { mount, render, open: openPanel, close, toggle, destroy, setRailAttached, isOpen: () => open, getElement: () => panel };
 }
